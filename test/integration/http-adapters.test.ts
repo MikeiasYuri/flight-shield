@@ -1,18 +1,27 @@
-import { createServer, type Server } from 'node:http';
+import { createServer, type Server, type ServerResponse } from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   createRedisAdapter,
   MemoryCacheAdapter,
   StampedeShield,
 } from '../../src/index.js';
-import { withExpressShield } from '../../src/http.js';
+import {
+  createHttpShield,
+  withExpressShield,
+  withFastifyShield,
+  type FastifyReplyLike,
+} from '../../src/http.js';
 
 const servers: Server[] = [];
 
 afterEach(async () => {
   await Promise.all(
     servers.splice(0).map(
-      (server) => new Promise<void>((resolve) => server.close(() => resolve())),
+      (server) => new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        // An aborted fetch can leave a replacement socket idle in the pool.
+        server.closeAllConnections();
+      }),
     ),
   );
 });
@@ -25,6 +34,13 @@ async function listen(server: Server): Promise<string> {
     throw new Error('Unexpected server address');
   }
   return `http://127.0.0.1:${address.port}`;
+}
+
+function fastifyReply(res: ServerResponse): FastifyReplyLike {
+  return {
+    raw: res,
+    header(name, value) { res.setHeader(name, value); },
+  };
 }
 
 describe('integration: flight-shield/http over real loopback HTTP', () => {
@@ -51,13 +67,16 @@ describe('integration: flight-shield/http over real loopback HTTP', () => {
       ),
     );
 
+    const burstSize = 25;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
     let dbCalls = 0;
     let version = 1;
     const handler = withExpressShield(
       shield,
       async () => {
         dbCalls += 1;
-        await new Promise((r) => setTimeout(r, 20));
+        await gate;
         return { version };
       },
       {
@@ -86,13 +105,19 @@ describe('integration: flight-shield/http over real loopback HTTP', () => {
 
     const baseUrl = await listen(server);
 
-    // 25 concurrent GETs -> 1 DB call
-    const burst = await Promise.all(
-      Array.from({ length: 25 }, () => fetch(`${baseUrl}/item?b=2&a=1`)),
+    // Hold the loader until even the last socket has reached the foreground flight.
+    const pending = Promise.all(
+      Array.from({ length: burstSize }, () => fetch(`${baseUrl}/item?b=2&a=1`)),
     );
+    try {
+      await expect.poll(() => shield.getStats().misses, { timeout: 5_000 }).toBe(burstSize);
+    } finally {
+      release();
+    }
+    const burst = await pending;
     expect(dbCalls).toBe(1);
     expect(burst.every((r) => r.status === 200 && r.headers.get('x-cache') === 'MISS')).toBe(true);
-    expect(burst.every((r) => r.headers.get('x-flight-coalesced') === '25')).toBe(true);
+    expect(burst.every((r) => r.headers.get('x-flight-coalesced') === String(burstSize))).toBe(true);
 
     // Subsequent GET is a fresh hit
     const fresh = await fetch(`${baseUrl}/item?a=1&b=2`);
@@ -130,7 +155,11 @@ describe('integration: flight-shield/http over real loopback HTTP', () => {
       { ttlMs: 5_000, key: 'disconnect-test' },
     );
 
+    let disconnected = false;
     const server = createServer((req, res) => {
+      res.once('close', () => {
+        if (!res.writableEnded) disconnected = true;
+      });
       handler(req, res, (err) => {
         res.statusCode = 500;
         res.end(String(err));
@@ -139,18 +168,118 @@ describe('integration: flight-shield/http over real loopback HTTP', () => {
 
     const baseUrl = await listen(server);
     const ac = new AbortController();
-    const doomed = fetch(`${baseUrl}/slow`, { signal: ac.signal }).catch((e) => e);
+    const doomed = fetch(`${baseUrl}/slow`, { signal: ac.signal });
     const survivor = fetch(`${baseUrl}/slow`);
 
-    await new Promise((r) => setTimeout(r, 25));
-    ac.abort();
-    await doomed;
-    await new Promise((r) => setTimeout(r, 25));
-    expect(loaderAborted).toBe(false);
-
-    release({ ok: 'survived' });
+    try {
+      await expect.poll(() => shield.getStats().misses, { timeout: 5_000 }).toBe(2);
+      ac.abort();
+      await expect(doomed).rejects.toMatchObject({ name: 'AbortError' });
+      await expect.poll(() => disconnected, { timeout: 5_000 }).toBe(true);
+      expect(loaderAborted).toBe(false);
+    } finally {
+      release({ ok: 'survived' });
+    }
     const res = await survivor;
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: 'survived' });
+  });
+
+  it.each(['web', 'hono', 'express', 'fastify'] as const)(
+    'applies shared method and header defaults over HTTP with the %s adapter',
+    async (adapter) => {
+      const http = createHttpShield(new StampedeShield<unknown>(), {
+        methods: ['PUT'],
+        headerName: 'X-Route-Cache',
+        debugHeaders: true,
+        ttlMs: 30_000,
+        beta: 0,
+      });
+      let calls = 0;
+      const load = () => ({ adapter, call: ++calls });
+      const express = http.express(load);
+      const fastify = http.fastify(load);
+      const web = http.web(() => Response.json(load(), { status: 201 }));
+      const hono = http.hono();
+
+      // Use actual sockets, with just the reply/context surface each framework provides.
+      const server = createServer((req, res) => {
+        async function dispatch(): Promise<void> {
+          if (adapter === 'express') {
+            await express(req, res, (error) => { throw error; });
+            return;
+          }
+          if (adapter === 'fastify') {
+            const value = await fastify(req, fastifyReply(res));
+            res.end(JSON.stringify(value));
+            return;
+          }
+
+          const request = new Request(new URL(req.url ?? '/', baseUrl), { method: req.method });
+          let response: Response;
+          if (adapter === 'web') {
+            response = await web(request);
+          } else {
+            const context = { req: { raw: request }, res: new Response() };
+            await hono(context, async () => { context.res = Response.json(load(), { status: 201 }); });
+            response = context.res;
+          }
+          res.statusCode = response.status;
+          response.headers.forEach((value, name) => res.setHeader(name, value));
+          res.end(await response.text());
+        }
+        dispatch().catch((error) => res.destroy(error));
+      });
+      const baseUrl = await listen(server);
+      const status = adapter === 'web' || adapter === 'hono' ? 201 : 200;
+
+      const miss = await fetch(`${baseUrl}/item?b=2&a=1`, { method: 'PUT' });
+      expect(miss.status).toBe(status);
+      expect(miss.headers.get('x-route-cache')).toBe('MISS');
+      expect(miss.headers.get('x-flight-coalesced')).toBe('1');
+      expect(miss.headers.get('x-cache')).toBeNull();
+      expect(await miss.json()).toEqual({ adapter, call: 1 });
+
+      const fresh = await fetch(`${baseUrl}/item?a=1&b=2`, { method: 'PUT' });
+      expect(fresh.status).toBe(status);
+      expect(fresh.headers.get('x-route-cache')).toBe('FRESH');
+      expect(fresh.headers.get('x-flight-coalesced')).toBe('0');
+      expect(await fresh.json()).toEqual({ adapter, call: 1 });
+
+      // A factory methods override must also turn off caching for the default GET.
+      const bypass = await fetch(`${baseUrl}/item?a=1&b=2`);
+      expect(bypass.headers.get('x-route-cache')).toBeNull();
+      expect(bypass.headers.get('x-flight-coalesced')).toBeNull();
+      expect(await bypass.json()).toEqual({ adapter, call: 2 });
+    },
+  );
+
+  it('rejects the Fastify caller with AbortError when its socket closes before the reply', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const shield = new StampedeShield<string>();
+    const handler = withFastifyShield(shield, async () => {
+      await gate;
+      return 'late';
+    });
+
+    let failure: unknown;
+    const server = createServer((req, res) => {
+      handler(req, fastifyReply(res)).then(
+        (body) => res.end(body),
+        (error) => { failure = error; },
+      );
+    });
+    const baseUrl = await listen(server);
+    const ac = new AbortController();
+    const client = fetch(`${baseUrl}/slow`, { signal: ac.signal });
+    try {
+      await expect.poll(() => shield.getStats().misses, { timeout: 5_000 }).toBe(1);
+      ac.abort();
+      await expect(client).rejects.toMatchObject({ name: 'AbortError' });
+      await expect.poll(() => failure, { timeout: 5_000 }).toMatchObject({ name: 'AbortError' });
+    } finally {
+      release();
+    }
   });
 });
