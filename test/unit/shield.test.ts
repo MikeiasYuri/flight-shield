@@ -316,6 +316,59 @@ describe('MemoryCacheAdapter', () => {
     expect(wide.get('builtins')).toBeDefined();
     expect(wide.byteSize).toBeGreaterThan(20);
   });
+
+  it('regression #87: measures URL, URLSearchParams, and Headers bytes and skips oversize entries', () => {
+    const mkEnv = <T,>(value: T) => ({
+      value,
+      deltaMs: 1,
+      expiry: Date.now() + 5_000,
+      staleExpiry: Date.now() + 10_000,
+    });
+    const big = 'x'.repeat(2_000);
+    const limited = new MemoryCacheAdapter<unknown>({ maxBytes: 128 });
+
+    limited.set('u', mkEnv(new URL(`https://example.com/${big}`)), 5_000);
+    limited.set('p', mkEnv(new URLSearchParams({ payload: big })), 5_000);
+    limited.set('h', mkEnv(new Headers({ 'x-payload': big })), 5_000);
+    expect(limited.size).toBe(0);
+    expect(limited.byteSize).toBe(0);
+
+    const exact = new MemoryCacheAdapter<unknown>({ maxBytes: 1_000 });
+    const url = new URL('https://example.com/a');
+    exact.set('u', mkEnv(url), 5_000);
+    expect(exact.byteSize).toBe(1 + Buffer.byteLength(url.href, 'utf8'));
+    exact.clear();
+
+    const params = new URLSearchParams([
+      ['a', '1'],
+      ['a', 'é'],
+    ]);
+    exact.set('p', mkEnv(params), 5_000);
+    expect(exact.byteSize).toBe(1 + Buffer.byteLength('a1aé', 'utf8'));
+    exact.clear();
+
+    const headers = new Headers({ 'X-Note': 'café' });
+    exact.set('h', mkEnv(headers), 5_000);
+    expect(exact.byteSize).toBe(1 + Buffer.byteLength('x-notecafé', 'utf8'));
+    exact.clear();
+
+    // Attached own enumerable properties are included and cycles terminate cleanly.
+    const tagged = new URL('https://example.com/') as URL & { tag?: string; self?: unknown };
+    tagged.tag = 'ok';
+    tagged.self = tagged;
+    exact.set('t', mkEnv(tagged), 5_000);
+    expect(exact.byteSize).toBe(
+      1 + Buffer.byteLength(tagged.href, 'utf8') + Buffer.byteLength('tagokself', 'utf8'),
+    );
+    exact.clear();
+
+    // Nested and shared references are counted once.
+    const shared = new Headers({ 'x-id': 'abc' });
+    exact.set('s', mkEnv({ left: shared, right: shared }), 5_000);
+    expect(exact.byteSize).toBe(
+      1 + Buffer.byteLength('left', 'utf8') + Buffer.byteLength('x-idabc', 'utf8') + Buffer.byteLength('right', 'utf8'),
+    );
+  });
 });
 
 describe('StampedeShield', () => {

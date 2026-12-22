@@ -372,7 +372,16 @@ function estimateValueBytes(value: unknown, seen?: WeakSet<object>): number {
       }
 
       // Fast path for non-plain flat objects (e.g. Object.create(null) / class instances) without WeakSet.
-      if (seen === undefined && !Array.isArray(value) && !(value instanceof Map) && !(value instanceof Set) && !(value instanceof Error)) {
+      if (
+        seen === undefined &&
+        !Array.isArray(value) &&
+        !(value instanceof Map) &&
+        !(value instanceof Set) &&
+        !(value instanceof Error) &&
+        !(typeof URL !== 'undefined' && value instanceof URL) &&
+        !(typeof URLSearchParams !== 'undefined' && value instanceof URLSearchParams) &&
+        !(typeof Headers !== 'undefined' && value instanceof Headers)
+      ) {
         return estimateOwnProperties(value, undefined);
       }
 
@@ -414,6 +423,23 @@ function estimateValueBytes(value: unknown, seen?: WeakSet<object>): number {
           total += estimateValueBytes(value[i], visited);
         }
         return total;
+      }
+      if (typeof URL !== 'undefined' && value instanceof URL) {
+        return utf8ByteLength(value.href) + estimateOwnProperties(value, visited);
+      }
+      if (typeof URLSearchParams !== 'undefined' && value instanceof URLSearchParams) {
+        let total = 0;
+        for (const [k, v] of value.entries()) {
+          total += utf8ByteLength(k) + utf8ByteLength(v);
+        }
+        return total + estimateOwnProperties(value, visited);
+      }
+      if (typeof Headers !== 'undefined' && value instanceof Headers) {
+        let total = 0;
+        for (const [name, val] of value.entries()) {
+          total += utf8ByteLength(name) + utf8ByteLength(val);
+        }
+        return total + estimateOwnProperties(value, visited);
       }
 
       return estimateOwnProperties(value, visited);
